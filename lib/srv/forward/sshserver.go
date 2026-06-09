@@ -1482,17 +1482,21 @@ func (s *Server) dispatch(ctx context.Context, ch ssh.Channel, req *ssh.Request,
 }
 
 func (s *Server) handleAgentForward(ctx context.Context, ch ssh.Channel, req *ssh.Request, scx *srv.ServerContext) (err error) {
-	event := scx.GetAgentForwardEvent()
-	defer func() {
-		if err != nil {
-			event.Metadata.Code = events.AgentForwardFailureCode
-			event.Status.Success = false
-			event.Status.Error = err.Error()
-		}
-		if emitErr := s.EmitAuditEvent(ctx, event); emitErr != nil {
-			scx.Logger.WarnContext(ctx, "Failed to emit agent-forward event", "error", emitErr)
-		}
-	}()
+	// When ProxyingPermit is set, a downstream Teleport node enforces RBAC and
+	// emits an agent-forward event; skipped here to avoid duplication.
+	if scx.Identity.ProxyingPermit == nil {
+		event := scx.GetAgentForwardEvent()
+		defer func() {
+			if err != nil {
+				event.Metadata.Code = events.AgentForwardFailureCode
+				event.Status.Success = false
+				event.Status.Error = err.Error()
+			}
+			if emitErr := s.EmitAuditEvent(ctx, event); emitErr != nil {
+				scx.Logger.WarnContext(ctx, "Failed to emit agent-forward event", "error", emitErr)
+			}
+		}()
+	}
 
 	// Check if the user's RBAC role allows agent forwarding.
 	if err := s.authHandlers.CheckAgentForward(scx); err != nil {
@@ -1588,6 +1592,7 @@ func (s *Server) handleX11Forward(ctx context.Context, ch ssh.Channel, req *ssh.
 			LocalAddr:  s.sconn.LocalAddr().String(),
 			RemoteAddr: s.sconn.RemoteAddr().String(),
 		},
+		ServerMetadata: scx.ServerMetadata(),
 	}
 
 	defer func() {
