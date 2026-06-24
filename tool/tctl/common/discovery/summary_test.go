@@ -117,6 +117,267 @@ func TestBuildDiscoveryTextSummariesFromConfigs(t *testing.T) {
 	require.Nil(t, azureSummary.LastRun)
 }
 
+func TestSummarizeConfigStatus(t *testing.T) {
+	t.Parallel()
+
+	lastRun := time.Date(2026, 1, 15, 11, 58, 0, 0, time.UTC)
+	errorMessage := "AccessDenied: missing ec2:DescribeInstances permission"
+
+	tests := []struct {
+		name   string
+		status discoveryconfig.Status
+		want   configStatusSummary
+	}{
+		{
+			name:   "empty status is not reporting",
+			status: discoveryconfig.Status{},
+			want: configStatusSummary{
+				label: "not reporting yet",
+			},
+		},
+		{
+			name: "unspecified state is not reporting",
+			status: discoveryconfig.Status{
+				State: discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_UNSPECIFIED.String(),
+			},
+			want: configStatusSummary{
+				label: "not reporting yet",
+			},
+		},
+		{
+			name: "last sync time reports status",
+			status: discoveryconfig.Status{
+				LastSyncTime: lastRun,
+			},
+			want: configStatusSummary{
+				reported: true,
+				label:    "reported",
+				lastRun:  &lastRun,
+			},
+		},
+		{
+			name: "integration resources report status",
+			status: discoveryconfig.Status{
+				IntegrationDiscoveredResources: map[string]*discoveryconfig.IntegrationDiscoveredSummary{
+					"aws-prod": nil,
+				},
+			},
+			want: configStatusSummary{
+				reported: true,
+				label:    "reported",
+			},
+		},
+		{
+			name: "running state is healthy",
+			status: discoveryconfig.Status{
+				State: discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_RUNNING.String(),
+			},
+			want: configStatusSummary{
+				reported: true,
+				label:    "healthy",
+			},
+		},
+		{
+			name: "syncing state is syncing",
+			status: discoveryconfig.Status{
+				State: discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_SYNCING.String(),
+			},
+			want: configStatusSummary{
+				reported: true,
+				label:    "syncing",
+			},
+		},
+		{
+			name: "error state is error",
+			status: discoveryconfig.Status{
+				State: discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_ERROR.String(),
+			},
+			want: configStatusSummary{
+				reported: true,
+				label:    "error",
+				isError:  true,
+			},
+		},
+		{
+			name: "error message is error",
+			status: discoveryconfig.Status{
+				State:        discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_RUNNING.String(),
+				ErrorMessage: &errorMessage,
+			},
+			want: configStatusSummary{
+				reported:     true,
+				label:        "error",
+				errorMessage: errorMessage,
+				isError:      true,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := summarizeConfigStatus(tt.status)
+			require.Equal(t, tt.want.reported, got.reported)
+			require.Equal(t, tt.want.label, got.label)
+			require.Equal(t, tt.want.errorMessage, got.errorMessage)
+			require.Equal(t, tt.want.isError, got.isError)
+			if tt.want.lastRun == nil {
+				require.Nil(t, got.lastRun)
+				return
+			}
+			require.NotNil(t, got.lastRun)
+			require.Equal(t, *tt.want.lastRun, *got.lastRun)
+		})
+	}
+}
+
+func TestResolveSummaryResult(t *testing.T) {
+	t.Parallel()
+
+	lastRun := time.Date(2026, 1, 15, 11, 58, 0, 0, time.UTC)
+	errorMessage := "AccessDenied: missing ec2:DescribeInstances permission"
+
+	tests := []struct {
+		name        string
+		status      configStatusSummary
+		supports    bool
+		counts      *discoveryconfigv1.ResourcesDiscoveredSummary
+		want        summaryResult
+		wantLastRun *time.Time
+	}{
+		{
+			name: "error status wins",
+			status: configStatusSummary{
+				reported:     true,
+				errorMessage: errorMessage,
+				isError:      true,
+			},
+			supports: true,
+			counts:   discoveryResourcesSummary(10, 8, 2, lastRun),
+			want: summaryResult{
+				Kind:    resultError,
+				Message: errorMessage,
+			},
+		},
+		{
+			name:     "no reported status",
+			supports: true,
+			want: summaryResult{
+				Kind: resultNotReporting,
+			},
+		},
+		{
+			name: "reported unsupported resource",
+			status: configStatusSummary{
+				reported: true,
+			},
+			want: summaryResult{
+				Kind: resultUnsupported,
+			},
+		},
+		{
+			name: "reported supported resource without resource status",
+			status: configStatusSummary{
+				reported: true,
+			},
+			supports: true,
+			want: summaryResult{
+				Kind: resultNoResourceStatus,
+			},
+		},
+		{
+			name: "reported counts",
+			status: configStatusSummary{
+				reported: true,
+			},
+			supports: true,
+			counts:   discoveryResourcesSummary(10, 8, 2, lastRun),
+			want: summaryResult{
+				Kind:     resultCounts,
+				Found:    10,
+				Enrolled: 8,
+				Failed:   2,
+			},
+			wantLastRun: &lastRun,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, lastRun := resolveSummaryResult(tt.status, tt.supports, tt.counts)
+			require.Equal(t, tt.want, got)
+			if tt.wantLastRun == nil {
+				require.Nil(t, lastRun)
+				return
+			}
+			require.NotNil(t, lastRun)
+			require.Equal(t, *tt.wantLastRun, *lastRun)
+		})
+	}
+}
+
+func TestFormatMatchTags(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		labels types.Labels
+		want   string
+	}{
+		{
+			name: "empty labels match all",
+			want: "all",
+		},
+		{
+			name: "wildcard labels match all",
+			labels: types.Labels{
+				types.Wildcard: {types.Wildcard},
+			},
+			want: "all",
+		},
+		{
+			name: "single value",
+			labels: types.Labels{
+				"env": {"prod"},
+			},
+			want: "env=prod",
+		},
+		{
+			name: "multiple values are sorted",
+			labels: types.Labels{
+				"env": {"staging", "prod"},
+			},
+			want: "env in (prod, staging)",
+		},
+		{
+			name: "keys are sorted",
+			labels: types.Labels{
+				"team": {"platform"},
+				"env":  {"prod"},
+			},
+			want: "env=prod, team=platform",
+		},
+		{
+			name: "key with no values",
+			labels: types.Labels{
+				"env": nil,
+			},
+			want: "env",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, tt.want, formatMatchTags(tt.labels))
+		})
+	}
+}
+
 func discoveryResourcesSummary(found, enrolled, failed uint64, syncEnd time.Time) *discoveryconfigv1.ResourcesDiscoveredSummary {
 	return discoveryconfigv1.ResourcesDiscoveredSummary_builder{
 		Found:    found,

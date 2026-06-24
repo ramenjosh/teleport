@@ -18,6 +18,7 @@ package discovery
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -54,6 +55,17 @@ type summaryResult struct {
 	Message  string
 }
 
+// configStatusSummary is the user-facing interpretation of a discovery config's
+// raw status. It keeps status-state decisions separate from resource-count
+// decisions.
+type configStatusSummary struct {
+	reported     bool
+	label        string
+	lastRun      *time.Time
+	errorMessage string
+	isError      bool
+}
+
 // summaryBlock is a single rendered block of the text summary output: one
 // cloud/resource-type/integration grouping for a discovery config.
 type summaryBlock struct {
@@ -69,13 +81,15 @@ type summaryBlock struct {
 	Status         string
 	LastRun        *time.Time
 	Result         summaryResult
+}
 
-	// The fields below capture the inputs needed to resolve Result during
-	// finalization. They are not rendered directly.
-	hasStatus      bool
+// summaryBlockBuilder carries the build-only state needed to turn matcher
+// scopes and discovery status into a render-ready summaryBlock.
+type summaryBlockBuilder struct {
+	block          summaryBlock
+	configStatus   configStatusSummary
 	supportsCounts bool
 	counts         *discoveryconfigv1.ResourcesDiscoveredSummary
-	errorMessage   string
 }
 
 type summaryBlockKey struct {
@@ -85,8 +99,17 @@ type summaryBlockKey struct {
 	integration  string
 }
 
+type summaryMatcherScope struct {
+	integration    string
+	resourceTypes  []string
+	regions        []string
+	subscriptions  []string
+	resourceGroups []string
+	tags           types.Labels
+}
+
 func buildSummaryBlocks(configs []*discoveryconfig.DiscoveryConfig, cloudProviders cloudProviderConfig, integrationFilter string) []summaryBlock {
-	rows := make(map[summaryBlockKey]*summaryBlock)
+	rows := make(map[summaryBlockKey]*summaryBlockBuilder)
 	for _, dc := range configs {
 		if cloudProviders.aws {
 			addAWSBlocks(rows, dc, integrationFilter)
@@ -98,8 +121,7 @@ func buildSummaryBlocks(configs []*discoveryconfig.DiscoveryConfig, cloudProvide
 
 	out := make([]summaryBlock, 0, len(rows))
 	for _, row := range rows {
-		finalizeBlock(row)
-		out = append(out, *row)
+		out = append(out, row.build())
 	}
 
 	slices.SortFunc(out, func(a, b summaryBlock) int {
@@ -117,32 +139,52 @@ func buildSummaryBlocks(configs []*discoveryconfig.DiscoveryConfig, cloudProvide
 	return out
 }
 
-func addAWSBlocks(rows map[summaryBlockKey]*summaryBlock, dc *discoveryconfig.DiscoveryConfig, integrationFilter string) {
-	for _, matcher := range dc.Spec.AWS {
-		if !matchesIntegration(matcher.Integration, integrationFilter) {
-			continue
-		}
-
-		for _, matcherType := range matcher.Types {
-			desc := describeAWSResource(matcherType)
-			counts := desc.lookupCounts(dc.Status.IntegrationDiscoveredResources[matcher.Integration])
-			row := ensureBlock(rows, dc, cloudAWS, desc.displayName, matcher.Integration, desc.supportsCounts, counts)
-			addBlockScope(row, matcher.Regions, nil, nil, matcher.Tags)
-		}
-	}
+func addAWSBlocks(rows map[summaryBlockKey]*summaryBlockBuilder, dc *discoveryconfig.DiscoveryConfig, integrationFilter string) {
+	addCloudBlocks(rows, dc, dc.Spec.AWS, cloudAWS, integrationFilter, describeAWSResource,
+		func(matcher types.AWSMatcher) summaryMatcherScope {
+			return summaryMatcherScope{
+				integration:   matcher.Integration,
+				resourceTypes: matcher.Types,
+				regions:       matcher.Regions,
+				tags:          matcher.Tags,
+			}
+		})
 }
 
-func addAzureBlocks(rows map[summaryBlockKey]*summaryBlock, dc *discoveryconfig.DiscoveryConfig, integrationFilter string) {
-	for _, matcher := range dc.Spec.Azure {
-		if !matchesIntegration(matcher.Integration, integrationFilter) {
+func addAzureBlocks(rows map[summaryBlockKey]*summaryBlockBuilder, dc *discoveryconfig.DiscoveryConfig, integrationFilter string) {
+	addCloudBlocks(rows, dc, dc.Spec.Azure, cloudAzure, integrationFilter, describeAzureResource,
+		func(matcher types.AzureMatcher) summaryMatcherScope {
+			return summaryMatcherScope{
+				integration:    matcher.Integration,
+				resourceTypes:  matcher.Types,
+				regions:        matcher.Regions,
+				subscriptions:  matcher.Subscriptions,
+				resourceGroups: matcher.ResourceGroups,
+				tags:           matcher.ResourceTags,
+			}
+		})
+}
+
+func addCloudBlocks[M any](
+	rows map[summaryBlockKey]*summaryBlockBuilder,
+	dc *discoveryconfig.DiscoveryConfig,
+	matchers []M,
+	cloud string,
+	integrationFilter string,
+	describe func(string) resourceDescriptor,
+	scope func(M) summaryMatcherScope,
+) {
+	for _, matcher := range matchers {
+		matcherScope := scope(matcher)
+		if !matchesIntegration(matcherScope.integration, integrationFilter) {
 			continue
 		}
 
-		for _, matcherType := range matcher.Types {
-			desc := describeAzureResource(matcherType)
-			counts := desc.lookupCounts(dc.Status.IntegrationDiscoveredResources[matcher.Integration])
-			row := ensureBlock(rows, dc, cloudAzure, desc.displayName, matcher.Integration, desc.supportsCounts, counts)
-			addBlockScope(row, matcher.Regions, matcher.Subscriptions, matcher.ResourceGroups, matcher.ResourceTags)
+		for _, matcherType := range matcherScope.resourceTypes {
+			desc := describe(matcherType)
+			counts := desc.lookupCounts(dc.Status.IntegrationDiscoveredResources[matcherScope.integration])
+			row := ensureBlock(rows, dc, cloud, desc.displayName, matcherScope.integration, desc.supportsCounts, counts)
+			addBlockScope(&row.block, matcherScope.regions, matcherScope.subscriptions, matcherScope.resourceGroups, matcherScope.tags)
 		}
 	}
 }
@@ -151,7 +193,7 @@ func addAzureBlocks(rows map[summaryBlockKey]*summaryBlock, dc *discoveryconfig.
 // sight. Status and resource counts are resolved once, at creation, and are
 // identical for every matcher that maps to the same block; later matchers only
 // contribute scope (regions, tags, etc.) via addBlockScope.
-func ensureBlock(rows map[summaryBlockKey]*summaryBlock, dc *discoveryconfig.DiscoveryConfig, cloud, resourceType, integration string, supportsCounts bool, counts *discoveryconfigv1.ResourcesDiscoveredSummary) *summaryBlock {
+func ensureBlock(rows map[summaryBlockKey]*summaryBlockBuilder, dc *discoveryconfig.DiscoveryConfig, cloud, resourceType, integration string, supportsCounts bool, counts *discoveryconfigv1.ResourcesDiscoveredSummary) *summaryBlockBuilder {
 	key := summaryBlockKey{
 		name:         dc.GetName(),
 		cloud:        cloud,
@@ -162,30 +204,58 @@ func ensureBlock(rows map[summaryBlockKey]*summaryBlock, dc *discoveryconfig.Dis
 		return row
 	}
 
-	row := &summaryBlock{
-		Name:           dc.GetName(),
-		DiscoveryGroup: dc.Spec.DiscoveryGroup,
-		Cloud:          cloud,
-		ResourceType:   resourceType,
-		Integration:    integration,
+	configStatus := summarizeConfigStatus(dc.Status)
+	row := &summaryBlockBuilder{
+		block: summaryBlock{
+			Name:           dc.GetName(),
+			DiscoveryGroup: dc.Spec.DiscoveryGroup,
+			Cloud:          cloud,
+			ResourceType:   resourceType,
+			Integration:    integration,
+			Status:         configStatus.label,
+			LastRun:        configStatus.lastRun,
+		},
+		configStatus:   configStatus,
 		supportsCounts: supportsCounts,
 		counts:         counts,
 	}
-	applyConfigStatus(row, dc.Status)
 	rows[key] = row
 	return row
 }
 
-func applyConfigStatus(row *summaryBlock, status discoveryconfig.Status) {
-	row.hasStatus = hasConfigStatus(status)
-	row.Status = humanConfigStatus(status, row.hasStatus)
+func summarizeConfigStatus(status discoveryconfig.Status) configStatusSummary {
+	out := configStatusSummary{
+		reported: hasConfigStatus(status),
+		label:    "not reporting yet",
+	}
 	if !status.LastSyncTime.IsZero() {
-		lastRun := status.LastSyncTime
-		row.LastRun = &lastRun
+		out.lastRun = new(status.LastSyncTime)
 	}
 	if status.ErrorMessage != nil {
-		row.errorMessage = *status.ErrorMessage
+		out.errorMessage = *status.ErrorMessage
+		out.isError = true
 	}
+
+	if !out.reported {
+		return out
+	}
+	if out.isError {
+		out.label = "error"
+		return out
+	}
+
+	switch status.State {
+	case discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_ERROR.String():
+		out.label = "error"
+		out.isError = true
+	case discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_SYNCING.String():
+		out.label = "syncing"
+	case discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_RUNNING.String():
+		out.label = "healthy"
+	default:
+		out.label = "reported"
+	}
+	return out
 }
 
 func hasConfigStatus(status discoveryconfig.Status) bool {
@@ -197,26 +267,6 @@ func hasConfigStatus(status discoveryconfig.Status) bool {
 		len(status.ServerStatus) > 0
 }
 
-func humanConfigStatus(status discoveryconfig.Status, hasStatus bool) string {
-	if !hasStatus {
-		return "not reporting yet"
-	}
-	if status.ErrorMessage != nil {
-		return "error"
-	}
-
-	switch status.State {
-	case discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_ERROR.String():
-		return "error"
-	case discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_SYNCING.String():
-		return "syncing"
-	case discoveryconfigv1.DiscoveryConfigState_DISCOVERY_CONFIG_STATE_RUNNING.String():
-		return "healthy"
-	default:
-		return "reported"
-	}
-}
-
 func addBlockScope(row *summaryBlock, regions, subscriptions, resourceGroups []string, tags types.Labels) {
 	row.Regions = appendUnique(row.Regions, regions...)
 	row.Subscriptions = appendUnique(row.Subscriptions, subscriptions...)
@@ -224,85 +274,82 @@ func addBlockScope(row *summaryBlock, regions, subscriptions, resourceGroups []s
 	row.MatchTags = appendUnique(row.MatchTags, formatMatchTags(tags))
 }
 
-// finalizeBlock sorts the merged scope and resolves the block's Result exactly
-// once, after every matcher for the block has been folded in.
-func finalizeBlock(row *summaryBlock) {
-	slices.Sort(row.Regions)
-	slices.Sort(row.Subscriptions)
-	slices.Sort(row.ResourceGroups)
-	slices.Sort(row.MatchTags)
-	row.Result = resolveResult(row)
+func (b *summaryBlockBuilder) build() summaryBlock {
+	block := b.block
+	slices.Sort(block.Regions)
+	slices.Sort(block.Subscriptions)
+	slices.Sort(block.ResourceGroups)
+	slices.Sort(block.MatchTags)
+
+	result, lastRun := resolveSummaryResult(b.configStatus, b.supportsCounts, b.counts)
+	block.Result = result
+	if lastRun != nil {
+		block.LastRun = lastRun
+	}
+	return block
 }
 
-func resolveResult(row *summaryBlock) summaryResult {
+func resolveSummaryResult(configStatus configStatusSummary, supportsCounts bool, counts *discoveryconfigv1.ResourcesDiscoveredSummary) (summaryResult, *time.Time) {
 	switch {
-	case row.Status == "error":
-		return summaryResult{Kind: resultError, Message: row.errorMessage}
-	case !row.hasStatus && row.counts == nil:
-		return summaryResult{Kind: resultNotReporting}
-	case !row.supportsCounts:
-		return summaryResult{Kind: resultUnsupported}
-	case row.counts == nil:
-		return summaryResult{Kind: resultNoResourceStatus}
+	case configStatus.isError:
+		return summaryResult{Kind: resultError, Message: configStatus.errorMessage}, nil
+	case !configStatus.reported && counts == nil:
+		return summaryResult{Kind: resultNotReporting}, nil
+	case !supportsCounts:
+		return summaryResult{Kind: resultUnsupported}, nil
+	case counts == nil:
+		return summaryResult{Kind: resultNoResourceStatus}, nil
 	default:
-		// Resource-level counts carry a more precise sync time than the
-		// config-level status, so prefer it for the "Last run:" line.
-		if syncTime := resourceSummarySyncTime(row.counts); syncTime != nil {
-			row.LastRun = syncTime
-		}
 		return summaryResult{
 			Kind:     resultCounts,
-			Found:    row.counts.GetFound(),
-			Enrolled: row.counts.GetEnrolled(),
-			Failed:   row.counts.GetFailed(),
-		}
+			Found:    counts.GetFound(),
+			Enrolled: counts.GetEnrolled(),
+			Failed:   counts.GetFailed(),
+		}, resourceSummarySyncTime(counts)
 	}
 }
 
 func resourceSummarySyncTime(counts *discoveryconfigv1.ResourcesDiscoveredSummary) *time.Time {
 	switch {
 	case counts.GetSyncEnd() != nil:
-		t := counts.GetSyncEnd().AsTime()
-		return &t
+		return new(counts.GetSyncEnd().AsTime())
 	case counts.GetSyncStart() != nil:
-		t := counts.GetSyncStart().AsTime()
-		return &t
+		return new(counts.GetSyncStart().AsTime())
 	default:
 		return nil
 	}
 }
 
 func formatMatchTags(labels types.Labels) string {
-	if len(labels) == 0 {
+	if matchAllLabels(labels) {
 		return "all"
 	}
 
-	keys := labelKeys(labels)
-	slices.Sort(keys)
-	if len(keys) == 1 && keys[0] == types.Wildcard && slices.Equal([]string(labels[types.Wildcard]), []string{types.Wildcard}) {
-		return "all"
-	}
-
-	parts := make([]string, 0, len(keys))
-	for _, key := range keys {
-		values := append([]string(nil), labels[key]...)
-		slices.Sort(values)
-		switch len(values) {
-		case 0:
-			parts = append(parts, key)
-		case 1:
-			parts = append(parts, key+"="+values[0])
-		default:
-			parts = append(parts, key+" in ("+strings.Join(values, ", ")+")")
-		}
+	parts := make([]string, 0, len(labels))
+	for _, key := range slices.Sorted(maps.Keys(labels)) {
+		parts = append(parts, formatMatchTag(key, labels[key]))
 	}
 	return strings.Join(parts, ", ")
 }
 
-func labelKeys(labels types.Labels) []string {
-	keys := make([]string, 0, len(labels))
-	for key := range labels {
-		keys = append(keys, key)
+func matchAllLabels(labels types.Labels) bool {
+	if len(labels) == 0 {
+		return true
 	}
-	return keys
+	values, ok := labels[types.Wildcard]
+	return ok && len(labels) == 1 && slices.Equal([]string(values), []string{types.Wildcard})
+}
+
+func formatMatchTag(key string, values []string) string {
+	values = slices.Clone(values)
+	slices.Sort(values)
+
+	switch len(values) {
+	case 0:
+		return key
+	case 1:
+		return key + "=" + values[0]
+	default:
+		return key + " in (" + strings.Join(values, ", ") + ")"
+	}
 }
