@@ -174,6 +174,7 @@ import (
 	alpnproxyauth "github.com/gravitational/teleport/lib/srv/alpnproxy/auth"
 	alpncommon "github.com/gravitational/teleport/lib/srv/alpnproxy/common"
 	"github.com/gravitational/teleport/lib/srv/app"
+	appcommon "github.com/gravitational/teleport/lib/srv/app/common"
 	"github.com/gravitational/teleport/lib/srv/db"
 	"github.com/gravitational/teleport/lib/srv/desktop"
 	"github.com/gravitational/teleport/lib/srv/ingress"
@@ -7051,6 +7052,10 @@ func (process *TeleportProcess) initApps() {
 			Logger:            logger,
 			LimiterConfig:     process.Config.Apps.Limiter,
 			MCPDemoServer:     process.Config.Apps.MCPDemoServer,
+			TargetHostPolicy: appcommon.TargetHostPolicy{
+				AllowedPrefixes: process.Config.Apps.AllowedHosts,
+				DeniedPrefixes:  process.Config.Apps.DeniedHosts,
+			},
 		})
 		if err != nil {
 			return trace.Wrap(err)
