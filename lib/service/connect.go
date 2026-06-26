@@ -170,6 +170,20 @@ func (process *TeleportProcess) assertSystemRoles(rolesToAssert []types.SystemRo
 	return assertionID, nil
 }
 
+// handleVersionCompatibilityError implements this agent's policy for an
+// incompatible cluster version. Any version incompatibility is fatal unless
+// the --skip-version-check flag is provided.
+func (process *TeleportProcess) handleVersionCompatibilityError(ctx context.Context, err error) error {
+	if process.Config.SkipVersionCheck {
+		process.logger.WarnContext(ctx,
+			"Skipping version check because --skip-version-check flag is provided.",
+			"error", err,
+		)
+		return nil
+	}
+	return trace.Wrap(err, "To connect anyway pass the --skip-version-check flag.")
+}
+
 func (process *TeleportProcess) authServerTooOld(resp *proto.PingResponse) error {
 	serverVersion, err := semver.NewVersion(resp.ServerVersion)
 	if err != nil {
@@ -821,10 +835,10 @@ func (process *TeleportProcess) makeJoinParams(
 		JoinMethod:           process.Config.JoinMethod,
 		// this circuit breaker is used for a client that only does a few
 		// requests before closing
-		CircuitBreakerConfig: breaker.NoopBreakerConfig(),
-		FIPS:                 process.Config.FIPS,
-		Insecure:             process.Config.InsecureMode,
-		SkipVersionCheck:     process.Config.SkipVersionCheck,
+		CircuitBreakerConfig:        breaker.NoopBreakerConfig(),
+		FIPS:                        process.Config.FIPS,
+		Insecure:                    process.Config.InsecureMode,
+		OnVersionCompatibilityError: process.handleVersionCompatibilityError,
 	}
 	if joinParams.JoinMethod == types.JoinMethodAzure {
 		joinParams.AzureParams = joinclient.AzureParams{

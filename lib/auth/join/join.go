@@ -201,9 +201,12 @@ type RegisterParams struct {
 	// Log is the logger to use for emitting log messages.
 	// If not specified, this defaults to the global logger.
 	Log *slog.Logger
-	// SkipVersionCheck bypasses the client-side minimum version check performed
-	// when joining via a proxy.
-	SkipVersionCheck bool
+	// OnVersionCompatibilityError, if non-nil, is invoked during a proxy join
+	// when this client is determined to be incompatible with the cluster's
+	// version. Returning a non-nil error aborts the join; returning nil allows it
+	// to proceed. When nil, the version check is skipped entirely and no request
+	// is made to the proxy's web API.
+	OnVersionCompatibilityError func(ctx context.Context, err error) error
 }
 
 func (r *RegisterParams) CheckAndSetDefaults() error {

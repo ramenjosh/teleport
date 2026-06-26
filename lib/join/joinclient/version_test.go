@@ -17,6 +17,7 @@
 package joinclient
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -276,14 +277,39 @@ func TestCheckClientVersionSupported(t *testing.T) {
 			t.Cleanup(srv.Close)
 
 			params := JoinParams{
-				Insecure:         true,
-				SkipVersionCheck: tc.skipVersionCheck,
-				Log:              logtest.NewLogger(),
+				Insecure: true,
+				OnVersionCompatibilityError: func(ctx context.Context, err error) error {
+					require.True(t, IsVersionIncompatible(err), "Expected version incompatibility error")
+					if tc.skipVersionCheck {
+						return nil
+					}
+					return err
+				},
+				Log: logtest.NewLogger(),
 			}
 			addr := strings.TrimPrefix(srv.URL, "https://")
 			tc.assertErr(t, checkClientVersionSupported(t.Context(), tc.clientVersion, params, addr))
 		})
 	}
+}
+
+// TestCheckClientVersionSupportedNoHandler ensures the version check is skipped
+// entirely, without contacting the proxy's web API, when no version
+// compatibility error handler is configured.
+func TestCheckClientVersionSupportedNoHandler(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request to proxy web API: %s", r.URL.Path)
+	}))
+	t.Cleanup(srv.Close)
+
+	params := JoinParams{
+		Insecure: true,
+		Log:      logtest.NewLogger(),
+	}
+	addr := strings.TrimPrefix(srv.URL, "https://")
+	require.NoError(t, checkClientVersionSupported(t.Context(), "1.0.0", params, addr))
 }
 
 // TestClientVersionErrorsAreFatal ensures a confirmed too-old or too-new client

@@ -175,10 +175,15 @@ func joinNew(ctx context.Context, params JoinParams) (*JoinResult, error) {
 // using the proxy's web API. It returns a [ClientTooOldError] when this client
 // is older than the advertised minimum client version, and a [ClientTooNewError]
 // when this client's major version is ahead of the cluster's. It is best-effort
-// and fails open, returning nil when the versions can't be determined. It is
-// bypassed with a warning on incompatibility when [JoinParams.SkipVersionCheck]
-// is set, which is generally set by the --skip-version-check CLI flag.
+// and fails open, returning nil when the versions can't be determined. It exits
+// early if no version compatibility error handler is configured.
 func checkClientVersionSupported(ctx context.Context, version string, params JoinParams, proxyAddr string) error {
+	if params.OnVersionCompatibilityError == nil {
+		params.Log.DebugContext(ctx,
+			"No version compatibility error handler configured, skipping client version check.")
+		return nil
+	}
+
 	resp, err := webclient.Find(&webclient.Config{
 		Context:   ctx,
 		ProxyAddr: proxyAddr,
@@ -212,17 +217,7 @@ func checkClientVersionSupported(ctx context.Context, version string, params Joi
 			)
 			continue
 		}
-		if params.SkipVersionCheck {
-			params.Log.WarnContext(ctx,
-				"This client is not compatible with the cluster's version, ignoring the version check because --skip-version-check is set.",
-				"error", err,
-				"min_client_version", resp.MinClientVersion,
-				"server_version", resp.ServerVersion,
-				"client_version", version,
-			)
-			continue
-		}
-		return trace.Wrap(err)
+		return trace.Wrap(params.OnVersionCompatibilityError(ctx, err))
 	}
 	return nil
 }
