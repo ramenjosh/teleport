@@ -1,0 +1,41 @@
+teleport:
+  # Teleport HTTPS Proxy Web Address, for Teleport Enterprise Cloud should be in the form "your-account.teleport.sh:443"
+  address: ""
+  # Secret containing identity, e.g., teleport-plugin-slack-identity
+  identitySecretName: ""
+  # Path within the secret containing the identity file.
+  identitySecretPath: ""
+
+slack:
+  # Slack Bot OAuth token.
+  # Provides the plugin permissions to read Slack user info and write to channels.
+  # Set this up under "OAuth & Permissions" in your Slack app settings.
+  token: ""
+
+review:
+  # Toggles native review feature. Default is false.
+  enabled: true
+  # Slack App-level token.
+  # Provides the plugin permissions to receive user interactions from Slack.
+  # This is different from the Bot OAuth token, and must be set up separately.
+  # Set this up under "Basic Information" in your Slack app settings.
+  appToken: ""
+  # Allows binding between Teleport username and Slack email.
+  # This should only be set to true if `review.slackUserIdTrait` is not configured in Teleport.
+  # We recommend configuring a trait for stronger identity binding. Default is false.
+  allowEmailUsernameMatch: false
+  # Name of the Teleport trait to bind Teleport user and Slack user.
+  # The trait should hold value of Slack user ID.
+  slackUserIdTrait: ""
+
+# Mapping from role to recipients
+# It must contain a mapping for `*` in case no matching roles are found.
+roleToRecipients: {}
+  # "dev": "devs-slack-channel"
+  # "*": ["admin@email.com", "admin-slack-channel"]
+
+log:
+  # Logger output. Could be "stdout", "stderr" or "/var/lib/teleport/slack.log"
+  output: stdout
+  # Logger severity. Could be "INFO", "ERROR", "DEBUG" or "WARN".
+  severity: INFO
